@@ -16,6 +16,15 @@ $env:PYTHONPATH="src"
 .\.venv\Scripts\python.exe -m ultrasound_ai.train_classifier --arch ultrasound_cnn --epochs 5 --image-size 64
 ```
 
+## Interactive Clinical Web UI
+
+```powershell
+$env:PYTHONPATH="src"
+.\.venv\Scripts\python.exe -m uvicorn ultrasound_ai.web_app:app --reload
+```
+
+Open `http://127.0.0.1:8000` to upload `.dcm` / `.png` / `.jpg` ultrasound scans (or click **Try Sample DICOM Phantom**), inspect Grad-CAM saliency heatmaps, view anonymized DICOM metadata, and run Faster R-CNN localization.
+
 ## BreastMNIST Benchmark (`224x224`, Colab T4 GPU, 15 Epochs, Val Youden Threshold)
 
 | Architecture | Threshold | ROC-AUC (95% CI) | PR-AUC | Sensitivity | Specificity |
