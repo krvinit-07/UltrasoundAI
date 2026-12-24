@@ -1,7 +1,10 @@
 import torch
 import torch.nn as nn
 from torchvision import models
-from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_320_fpn
+from torchvision.models.detection import (
+    FasterRCNN_MobileNet_V3_Large_320_FPN_Weights,
+    fasterrcnn_mobilenet_v3_large_320_fpn,
+)
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 
 
@@ -65,11 +68,16 @@ def build_detector(
     Build Faster R-CNN MobileNetV3-Large FPN for anatomical structure localization.
     num_classes includes background (e.g. 2 = background + target structure).
     """
-    weights_backbone = models.MobileNet_V3_Large_Weights.DEFAULT if pretrained_backbone else None
-    model = fasterrcnn_mobilenet_v3_large_320_fpn(
-        weights=None,
-        weights_backbone=weights_backbone,
-    )
+    if pretrained_backbone:
+        model = fasterrcnn_mobilenet_v3_large_320_fpn(
+            weights=FasterRCNN_MobileNet_V3_Large_320_FPN_Weights.DEFAULT,
+            trainable_backbone_layers=5,
+        )
+    else:
+        model = fasterrcnn_mobilenet_v3_large_320_fpn(
+            weights=None,
+            weights_backbone=None,
+        )
     in_features = model.roi_heads.box_predictor.cls_score.in_features
     model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
     return model

@@ -16,13 +16,13 @@ $env:PYTHONPATH="src"
 .\.venv\Scripts\python.exe -m ultrasound_ai.train_classifier --arch ultrasound_cnn --epochs 5 --image-size 64
 ```
 
-## BreastMNIST Benchmark (`224x224`, Colab T4 GPU, 15 Epochs)
+## BreastMNIST Benchmark (`224x224`, Colab T4 GPU, 15 Epochs, Val Youden Threshold)
 
-| Architecture | ROC-AUC (95% CI) | PR-AUC | Sensitivity | Specificity |
-| :--- | :--- | :--- | :--- | :--- |
-| `resnet18` (pretrained) | **0.8743** (`0.8110–0.9298`) | **0.9502** | 0.9035 | 0.6429 |
-| `mobilenet_v3_small` (pretrained) | 0.8400 (`0.7538–0.9058`) | 0.9290 | 0.9912 | 0.0952* |
-| `ultrasound_cnn` (from scratch) | 0.7811 (`0.6910–0.8663`) | 0.8849 | 0.2544* | 0.9286 |
+| Architecture | Threshold | ROC-AUC (95% CI) | PR-AUC | Sensitivity | Specificity |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `resnet18` (pretrained) | `0.6432` | **0.9288** (`0.8820–0.9686`) | **0.9722** | **0.8772** | **0.8095** |
+| `mobilenet_v3_small` (pretrained) | `0.9195` | 0.8561 (`0.7893–0.9077`) | 0.9450 | 0.9123 | 0.5000 |
+| `ultrasound_cnn` (from scratch) | `0.3689` | 0.7809 (`0.6985–0.8587`) | 0.8853 | 0.7193 | 0.7619 |
 
-*\*Initial run used fixed `0.5` threshold; validation Youden's $J$ threshold selection (`select_youden_threshold`) is now integrated into `train_classifier.py` to calibrate sensitivity/specificity per model.*
+*Subgroup breakdown (`resnet18`): `high_contrast` ROC-AUC `0.9282` (Sens `0.8519`, Spec `0.8750`) vs. `low_contrast` ROC-AUC `0.9250` (Sens `0.9000`, Spec `0.7222`).*
 

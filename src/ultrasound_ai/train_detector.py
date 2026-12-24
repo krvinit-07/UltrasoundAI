@@ -26,7 +26,7 @@ def run_detector_smoke(
     val_loader = DataLoader(val_ds, batch_size=4, shuffle=False, collate_fn=_collate)
 
     model = build_detector(num_classes=2, pretrained_backbone=pretrained_backbone).to(device)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.005, momentum=0.9, weight_decay=5e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
 
     for _ in range(epochs):
         model.train()
