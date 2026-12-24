@@ -1,7 +1,13 @@
 import numpy as np
 
 from ultrasound_ai.datasets import patient_grouped_split
-from ultrasound_ai.evaluation import bootstrap_binary_metrics, compute_iou, evaluate_detection_map50, evaluate_subgroups
+from ultrasound_ai.evaluation import (
+    bootstrap_binary_metrics,
+    compute_iou,
+    evaluate_detection_map50,
+    evaluate_subgroups,
+    select_youden_threshold,
+)
 
 
 def test_bootstrap_ci_and_subgroup_analysis() -> None:
@@ -17,6 +23,11 @@ def test_bootstrap_ci_and_subgroup_analysis() -> None:
     sub = evaluate_subgroups(y_true, y_prob, subgroups)
     assert set(sub.keys()) == {"low_contrast", "high_contrast"}
     assert sub["low_contrast"]["n"] == 5
+
+    # Ensure Youden's J recovers a sensible threshold when probabilities sit below 0.5
+    shifted_probs = np.array([0.05, 0.10, 0.15, 0.35, 0.42, 0.38, 0.12, 0.40, 0.08, 0.36])
+    thr = select_youden_threshold(y_true, shifted_probs)
+    assert 0.15 < thr < 0.40
 
 
 def test_patient_grouped_split_prevents_leakage() -> None:

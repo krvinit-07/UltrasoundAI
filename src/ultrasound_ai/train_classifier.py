@@ -7,7 +7,12 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from ultrasound_ai.datasets import load_breastmnist_datasets
-from ultrasound_ai.evaluation import bootstrap_binary_metrics, evaluate_subgroups, save_roc_plot
+from ultrasound_ai.evaluation import (
+    bootstrap_binary_metrics,
+    evaluate_subgroups,
+    save_roc_plot,
+    select_youden_threshold,
+)
 from ultrasound_ai.models import build_classifier
 
 
@@ -61,14 +66,22 @@ def train_and_evaluate(
         print(f"[{arch}] epoch={epoch}/{epochs} val_roc_auc={val_auc:.4f}")
 
     model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
+    val_true, val_prob, _ = _predict_loader(model, val_loader, device)
+    best_threshold = select_youden_threshold(val_true, val_prob)
+
     test_true, test_prob, test_subgroups = _predict_loader(model, test_loader, device)
     report = {
         "architecture": arch,
         "device": str(device),
         "epochs": epochs,
         "image_size": image_size,
-        "test_metrics_with_95ci": bootstrap_binary_metrics(test_true, test_prob, n_boot=500, seed=seed),
-        "subgroup_analysis": evaluate_subgroups(test_true, test_prob, test_subgroups),
+        "selected_threshold": best_threshold,
+        "test_metrics_with_95ci": bootstrap_binary_metrics(
+            test_true, test_prob, threshold=best_threshold, n_boot=500, seed=seed
+        ),
+        "subgroup_analysis": evaluate_subgroups(
+            test_true, test_prob, test_subgroups, threshold=best_threshold
+        ),
     }
 
     (out_path / f"{arch}_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

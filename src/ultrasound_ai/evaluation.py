@@ -111,6 +111,17 @@ def save_roc_plot(y_true: np.ndarray, y_prob: np.ndarray, output_path: str | Pat
     plt.close(fig)
 
 
+def select_youden_threshold(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    """Select the probability threshold maximizing Youden's J (sensitivity + specificity - 1) on validation data."""
+    if len(np.unique(y_true)) < 2:
+        return 0.5
+    fpr, tpr, thresholds = roc_curve(y_true, y_prob)
+    j_scores = tpr - fpr
+    best_idx = int(np.argmax(j_scores))
+    thr = float(thresholds[best_idx])
+    return round(min(max(thr, 0.05), 0.95), 4)
+
+
 def compute_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
     """Compute IoU between two [x1, y1, x2, y2] bounding boxes."""
     x1 = max(float(box_a[0]), float(box_b[0]))
