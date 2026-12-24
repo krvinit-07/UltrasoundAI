@@ -1,6 +1,7 @@
 from io import BytesIO
 from pathlib import Path
 from fastapi.testclient import TestClient
+import numpy as np
 from PIL import Image
 
 from ultrasound_ai.dicom_pipeline import create_synthetic_ultrasound_dicom
@@ -81,3 +82,25 @@ def test_physical_mm_measurements_from_dicom_spacing() -> None:
     assert meas["height_mm"] == 20.0
     assert meas["major_axis_mm"] == 25.0
     assert meas["area_mm2"] == 500.0
+
+
+def test_multipanel_2x2_sheet_upload_splits_4_panels() -> None:
+    rng = np.random.default_rng(11)
+    sheet = np.full((240, 300), 250, dtype=np.uint8)
+    for y0, y1 in [(12, 110), (130, 228)]:
+        for x0, x1 in [(12, 140), (160, 288)]:
+            sheet[y0:y1, x0:x1] = rng.integers(0, 130, size=(y1 - y0, x1 - x0), dtype=np.uint8)
+    buf = BytesIO()
+    Image.fromarray(sheet, mode="L").save(buf, format="PNG")
+    buf.seek(0)
+
+    res = client.post(
+        "/api/predict",
+        data={"arch": "ultrasound_cnn", "run_localization": "false", "auto_split_panels": "true"},
+        files={"file": ("quad_sheet.png", buf, "image/png")},
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["panel_count"] == 4
+    assert len(data["panels"]) == 4
+    assert "Panels Detected: 4" in data["clinical_summary"]

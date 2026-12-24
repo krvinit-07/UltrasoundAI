@@ -241,6 +241,10 @@
               <input id="locCheck" type="checkbox" checked />
               <span>Run localization &amp; physical size (mm)</span>
             </label>
+            <label class="check-row">
+              <input id="splitCheck" type="checkbox" checked />
+              <span>Auto-split multi-panel sheets (2×2 printouts)</span>
+            </label>
 
             <button id="analyzeBtn" type="submit" class="btn">Analyze Uploaded Scan</button>
             <button id="sampleBtn" type="button" class="btn btn-secondary">Try Sample DICOM Phantom</button>
@@ -267,6 +271,7 @@
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
             <h2 style="margin:0;">Clinical Triage &amp; Explainability</h2>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <span id="panelBadge" class="badge" style="display:none;"></span>
               <span id="qualityBadge" class="badge">Quality: —</span>
               <span id="ckptBadge" class="badge">Ready</span>
             </div>
@@ -340,6 +345,7 @@
     const sampleBtn = document.getElementById("sampleBtn");
     const archSelect = document.getElementById("archSelect");
     const locCheck = document.getElementById("locCheck");
+    const splitCheck = document.getElementById("splitCheck");
     const scanFile = document.getElementById("scanFile");
     const opacitySlider = document.getElementById("opacitySlider");
     const opacityVal = document.getElementById("opacityVal");
@@ -357,8 +363,9 @@
     opacitySlider.addEventListener("input", () => {
       const pct = Number(opacitySlider.value);
       opacityVal.textContent = pct + "%";
-      const overlay = document.getElementById("gradcamLayer");
-      if (overlay) overlay.style.opacity = String(pct / 100);
+      document.querySelectorAll(".gradcam-layer").forEach((el) => {
+        el.style.opacity = String(pct / 100);
+      });
     });
 
     document.getElementById("copyReportBtn").addEventListener("click", async () => {
@@ -396,6 +403,15 @@
       badge.textContent = data.checkpoint_loaded ? "Trained Checkpoint" : "Untrained / Base Weights";
       badge.className = "badge " + (data.checkpoint_loaded ? "ok" : "warn");
 
+      const pBadge = document.getElementById("panelBadge");
+      if (data.panel_count && data.panel_count > 1) {
+        pBadge.style.display = "inline-block";
+        pBadge.textContent = `${data.panel_count} Panels Detected`;
+        pBadge.className = "badge ok";
+      } else {
+        pBadge.style.display = "none";
+      }
+
       document.getElementById("guidanceLine").textContent =
         `${data.clinical_triage.recommended_action} ${data.image_quality.guidance} (${data.domain_scope})`;
 
@@ -412,26 +428,49 @@
 
       document.getElementById("opacityBar").style.display = "flex";
       const op = Number(opacitySlider.value) / 100;
-      let cards = `
-        <div class="img-card">
-          <div class="muted">Raw Windowed Scan</div>
-          <img src="${data.images.preprocessed_scan}" alt="Preprocessed ultrasound scan" />
-        </div>
-        <div class="img-card">
-          <div class="muted">Interactive Grad-CAM Overlay</div>
-          <div class="overlay-stage">
-            <img src="${data.images.preprocessed_scan}" alt="Scan base" />
-            <img id="gradcamLayer" class="overlay-layer" src="${data.images.heatmap_rgba}" alt="Grad-CAM layer" style="opacity:${op};" />
-          </div>
-        </div>
-      `;
-      if (data.images.localized_scan) {
-        cards += `
+      let cards = "";
+      if (data.panel_count && data.panel_count > 1) {
+        cards = data.panels.map((p) => {
+          const detHtml = p.images.localized_scan
+            ? `<div style="margin-top:8px;"><span class="muted">Boxes: ${p.detections.length}</span></div>`
+            : "";
+          return `
+            <div class="img-card">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
+                <strong>Panel ${p.panel_index}</strong>
+                <span class="badge">${(p.positive_probability * 100).toFixed(1)}%</span>
+              </div>
+              <div class="muted" style="font-size:0.78rem;">${p.panel_resolution} · ${p.clinical_triage.risk_tier}</div>
+              <div class="overlay-stage">
+                <img src="${p.images.localized_scan || p.images.preprocessed_scan}" alt="Panel ${p.panel_index}" />
+                <img class="overlay-layer gradcam-layer" src="${p.images.heatmap_rgba}" alt="Grad-CAM panel ${p.panel_index}" style="opacity:${op};" />
+              </div>
+              ${detHtml}
+            </div>
+          `;
+        }).join("");
+      } else {
+        cards = `
           <div class="img-card">
-            <div class="muted">Localization (${data.detections.length} boxes)</div>
-            <img src="${data.images.localized_scan}" alt="Localized ultrasound scan" />
+            <div class="muted">Raw Windowed Scan</div>
+            <img src="${data.images.preprocessed_scan}" alt="Preprocessed ultrasound scan" />
+          </div>
+          <div class="img-card">
+            <div class="muted">Interactive Grad-CAM Overlay</div>
+            <div class="overlay-stage">
+              <img src="${data.images.preprocessed_scan}" alt="Scan base" />
+              <img class="overlay-layer gradcam-layer" src="${data.images.heatmap_rgba}" alt="Grad-CAM layer" style="opacity:${op};" />
+            </div>
           </div>
         `;
+        if (data.images.localized_scan) {
+          cards += `
+            <div class="img-card">
+              <div class="muted">Localization (${data.detections.length} boxes)</div>
+              <img src="${data.images.localized_scan}" alt="Localized ultrasound scan" />
+            </div>
+          `;
+        }
       }
       document.getElementById("imagesGrid").innerHTML = cards;
 
@@ -465,6 +504,7 @@
       fd.append("file", file);
       fd.append("arch", archSelect.value);
       fd.append("run_localization", String(locCheck.checked));
+      fd.append("auto_split_panels", String(splitCheck.checked));
       callPredict("/api/predict", fd);
     });
 

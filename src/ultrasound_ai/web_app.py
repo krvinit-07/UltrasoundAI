@@ -19,6 +19,7 @@ from ultrasound_ai.dicom_pipeline import (
     create_synthetic_ultrasound_dicom,
     load_dicom_tensor,
     preprocess_ultrasound_array,
+    split_ultrasound_panels,
 )
 from ultrasound_ai.gradcam import GradCAM
 from ultrasound_ai.models import build_classifier, build_detector
@@ -304,6 +305,24 @@ def _run_inference(
         "image_quality": quality,
         "metadata": metadata,
         "clinical_summary": clinical_summary,
+        "panel_count": 1,
+        "panels": [
+            {
+                "panel_index": 1,
+                "panel_resolution": f"{orig_rows}x{orig_cols}",
+                "prediction": prediction_label,
+                "positive_probability": round(positive_prob, 4),
+                "clinical_triage": triage,
+                "image_quality": quality,
+                "images": {
+                    "preprocessed_scan": _pil_to_data_url(scan_img),
+                    "gradcam_overlay": _pil_to_data_url(gradcam_img),
+                    "heatmap_rgba": _pil_to_data_url(heatmap_rgba),
+                    "localized_scan": localized_data_url,
+                },
+                "detections": detections,
+            }
+        ],
         "images": {
             "preprocessed_scan": _pil_to_data_url(scan_img),
             "gradcam_overlay": _pil_to_data_url(gradcam_img),
@@ -377,6 +396,7 @@ async def predict(
     file: UploadFile = File(...),
     arch: Literal["ultrasound_cnn", "resnet18", "mobilenet_v3_small"] = Form("ultrasound_cnn"),
     run_localization: bool = Form(False),
+    auto_split_panels: bool = Form(True),
 ) -> dict:
     filename = file.filename or "scan.png"
     lower = filename.lower()
@@ -398,8 +418,6 @@ async def predict(
                 tensor, meta = load_dicom_tensor(dcm_path, image_size=224)
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid DICOM file: {exc}") from exc
-        orig_rows, orig_cols = meta.rows, meta.cols
-        spacing = meta.pixel_spacing_mm
         metadata = {
             "source": filename,
             "patient_hash": meta.patient_hash,
@@ -408,30 +426,98 @@ async def predict(
             "resolution": f"{meta.rows}x{meta.cols}",
             "pixel_spacing_mm": list(meta.pixel_spacing_mm) if meta.pixel_spacing_mm else None,
         }
-    else:
-        try:
-            pil = Image.open(io.BytesIO(raw_bytes)).convert("L")
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
-        arr = np.asarray(pil, dtype=np.float32)
-        tensor = preprocess_ultrasound_array(arr, image_size=224)
-        orig_rows, orig_cols = pil.height, pil.width
-        spacing = None
-        metadata = {
-            "source": filename,
-            "patient_hash": "N/A (non-DICOM)",
-            "modality": "Image Upload",
-            "photometric_interpretation": "MONOCHROME2",
-            "resolution": f"{pil.height}x{pil.width}",
-            "pixel_spacing_mm": None,
-        }
+        return _run_inference(
+            tensor=tensor,
+            metadata=metadata,
+            orig_rows=meta.rows,
+            orig_cols=meta.cols,
+            pixel_spacing_mm=meta.pixel_spacing_mm,
+            arch=arch,
+            run_localization=run_localization,
+        )
 
-    return _run_inference(
-        tensor=tensor,
-        metadata=metadata,
-        orig_rows=orig_rows,
-        orig_cols=orig_cols,
-        pixel_spacing_mm=spacing,
-        arch=arch,
-        run_localization=run_localization,
+    try:
+        pil = Image.open(io.BytesIO(raw_bytes)).convert("L")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+
+    arr = np.asarray(pil, dtype=np.float32)
+    panel_arrays = split_ultrasound_panels(arr) if auto_split_panels else [arr]
+    metadata = {
+        "source": filename,
+        "patient_hash": "N/A (non-DICOM)",
+        "modality": "Image Upload",
+        "photometric_interpretation": "MONOCHROME2",
+        "resolution": f"{pil.height}x{pil.width}",
+        "pixel_spacing_mm": None,
+    }
+
+    if len(panel_arrays) <= 1:
+        single_arr = panel_arrays[0]
+        tensor = preprocess_ultrasound_array(single_arr, image_size=224)
+        return _run_inference(
+            tensor=tensor,
+            metadata=metadata,
+            orig_rows=int(single_arr.shape[0]),
+            orig_cols=int(single_arr.shape[1]),
+            pixel_spacing_mm=None,
+            arch=arch,
+            run_localization=run_localization,
+        )
+
+    panel_results: list[dict] = []
+    for idx, p_arr in enumerate(panel_arrays, start=1):
+        p_tensor = preprocess_ultrasound_array(p_arr, image_size=224)
+        res = _run_inference(
+            tensor=p_tensor,
+            metadata=metadata,
+            orig_rows=int(p_arr.shape[0]),
+            orig_cols=int(p_arr.shape[1]),
+            pixel_spacing_mm=None,
+            arch=arch,
+            run_localization=run_localization,
+        )
+        panel_results.append({
+            "panel_index": idx,
+            "panel_resolution": f"{p_arr.shape[0]}x{p_arr.shape[1]}",
+            "prediction": res["prediction"],
+            "positive_probability": res["positive_probability"],
+            "clinical_triage": res["clinical_triage"],
+            "image_quality": res["image_quality"],
+            "images": res["images"],
+            "detections": res["detections"],
+        })
+
+    # Choose highest-risk panel as the study summary head
+    primary = max(panel_results, key=lambda p: p["positive_probability"])
+    analyzed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    frame_lines = "\n".join(
+        f"  - Panel {p['panel_index']} ({p['panel_resolution']}): {p['clinical_triage']['risk_tier']} "
+        f"({p['positive_probability'] * 100:.1f}%, {p['image_quality']['status']})"
+        for p in panel_results
     )
+    multi_summary = (
+        f"ULTRASOUND AI MULTI-PANEL REPORT ({analyzed_at})\n"
+        f"Source: {metadata['source']} | Sheet Resolution: {metadata['resolution']} | Panels Detected: {len(panel_results)}\n"
+        f"Model: {arch} | Highest-Risk Panel: Panel {primary['panel_index']} ({primary['clinical_triage']['risk_tier']})\n"
+        f"Per-Panel Findings:\n{frame_lines}\n"
+        f"Disclaimer: Decision support only — verify clinically before diagnosis."
+    )
+
+    return {
+        "analyzed_at": analyzed_at,
+        "architecture": arch,
+        "checkpoint_loaded": _load_classifier_with_checkpoint(arch)[1],
+        "domain_scope": "Trained on BreastMNIST (cropped breast ultrasound scans)",
+        "threshold": _load_classifier_with_checkpoint(arch)[2],
+        "positive_probability": primary["positive_probability"],
+        "prediction": primary["prediction"],
+        "clinical_triage": primary["clinical_triage"],
+        "image_quality": primary["image_quality"],
+        "metadata": metadata,
+        "clinical_summary": multi_summary,
+        "panel_count": len(panel_results),
+        "panels": panel_results,
+        "images": primary["images"],
+        "detections": primary["detections"],
+    }

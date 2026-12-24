@@ -64,6 +64,58 @@ def preprocess_ultrasound_array(
     return tensor.unsqueeze(0).repeat(3, 1, 1)
 
 
+def _contiguous_content_spans(is_content: np.ndarray, min_len: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, flag in enumerate(is_content):
+        if flag and start is None:
+            start = idx
+        elif not flag and start is not None:
+            if idx - start >= min_len:
+                spans.append((start, idx))
+            start = None
+    if start is not None and len(is_content) - start >= min_len:
+        spans.append((start, len(is_content)))
+    return spans
+
+
+def split_ultrasound_panels(pixels: np.ndarray) -> list[np.ndarray]:
+    """
+    Detect and crop individual ultrasound panels from multi-panel printouts (e.g. 2x2 sheets)
+    separated by bright white margins/gutters. Returns [pixels] for single-panel scans.
+    """
+    arr = pixels.astype(np.float32)
+    if arr.ndim == 3:
+        arr = arr.mean(axis=-1)
+
+    h, w = arr.shape
+    if h < 64 or w < 64:
+        return [arr]
+
+    # A gutter row/column has almost all pixels bright (>= 200); content has dark ultrasound regions (< 180)
+    row_dark_frac = (arr < 180.0).mean(axis=1)
+    col_dark_frac = (arr < 180.0).mean(axis=0)
+
+    row_spans = _contiguous_content_spans(row_dark_frac >= 0.15, min_len=max(24, int(h * 0.15)))
+    col_spans = _contiguous_content_spans(col_dark_frac >= 0.15, min_len=max(24, int(w * 0.15)))
+
+    if not row_spans or not col_spans:
+        return [arr]
+
+    panels: list[np.ndarray] = []
+    for y0, y1 in row_spans:
+        for x0, x1 in col_spans:
+            crop = arr[y0:y1, x0:x1]
+            if crop.std() > 10.0 and (crop < 180.0).mean() >= 0.15:
+                panels.append(crop)
+
+    if len(panels) >= 2:
+        return panels
+    if len(panels) == 1:
+        return panels
+    return [arr]
+
+
 def load_dicom_tensor(
     dicom_path: str | Path,
     *,
