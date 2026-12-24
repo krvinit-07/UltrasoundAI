@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.cm as cm
+import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image, ImageDraw
 import torch
@@ -60,8 +61,8 @@ DEFAULT_GPU_BENCHMARKS = [
 
 app = FastAPI(
     title="UltrasoundAI Clinical Studio",
-    version="0.1.0",
-    description="Interactive UI for DICOM preprocessing, CNN classification, Grad-CAM explainability, and localization.",
+    version="0.2.0",
+    description="Clinical decision-support UI for DICOM preprocessing, CNN classification, Grad-CAM explainability, and physical measurements.",
 )
 
 
@@ -77,9 +78,18 @@ def _pil_to_data_url(img: Image.Image) -> str:
     return f"data:image/png;base64,{encoded}"
 
 
+def _heatmap_rgba_image(heatmap: torch.Tensor, size: tuple[int, int]) -> Image.Image:
+    heat_np = heatmap.clamp(0, 1).numpy()
+    rgba = plt.get_cmap("inferno")(heat_np)
+    # Use intensity-scaled alpha so low-activation background stays transparent when layered over scan
+    rgba_u8 = (rgba * 255.0).astype(np.uint8)
+    rgba_u8[:, :, 3] = np.clip(heat_np * 230.0, 0, 230).astype(np.uint8)
+    return Image.fromarray(rgba_u8, mode="RGBA").resize(size)
+
+
 def _blend_gradcam(scan_img: Image.Image, heatmap: torch.Tensor) -> Image.Image:
     heat_np = heatmap.clamp(0, 1).numpy()
-    rgba = cm.get_cmap("inferno")(heat_np)
+    rgba = plt.get_cmap("inferno")(heat_np)
     heat_rgb = Image.fromarray((rgba[:, :, :3] * 255.0).astype(np.uint8)).resize(scan_img.size)
     return Image.blend(scan_img.convert("RGB"), heat_rgb, alpha=0.45)
 
@@ -120,10 +130,85 @@ def _load_classifier_with_checkpoint(arch: str) -> tuple[torch.nn.Module, bool, 
     return model, has_checkpoint, threshold
 
 
+def _assess_clinical_triage(positive_prob: float, threshold: float) -> dict:
+    low_cut = max(0.01, round(threshold * 0.75, 4))
+    high_cut = min(0.95, round(threshold + 0.12, 4))
+    if positive_prob < low_cut:
+        tier = "Low Risk"
+        level = "low"
+        action = "Routine review; low model suspicion relative to calibrated operating point."
+    elif positive_prob < high_cut:
+        tier = "Indeterminate / Borderline"
+        level = "borderline"
+        action = "Near decision boundary — manual clinician review recommended."
+    else:
+        tier = "High Suspicion"
+        level = "high"
+        action = "Priority specialist review recommended."
+    return {
+        "risk_tier": tier,
+        "risk_level": level,
+        "recommended_action": action,
+        "threshold_margin": round(abs(positive_prob - threshold), 4),
+    }
+
+
+def _assess_image_quality(tensor: torch.Tensor) -> dict:
+    gray = tensor[0].cpu().numpy()
+    contrast_std = float(gray.std())
+    if contrast_std < 0.14:
+        return {
+            "status": "Suboptimal / Low Contrast",
+            "is_adequate": False,
+            "contrast_std": round(contrast_std, 4),
+            "guidance": "Low acoustic contrast detected; consider adjusting probe gain/TGC or re-acquiring view.",
+        }
+    return {
+        "status": "Adequate Contrast",
+        "is_adequate": True,
+        "contrast_std": round(contrast_std, 4),
+        "guidance": "Image contrast within expected dynamic range for inference.",
+    }
+
+
+def _compute_box_measurements(
+    box: list[float],
+    *,
+    orig_rows: int,
+    orig_cols: int,
+    pixel_spacing_mm: tuple[float, float] | None,
+    canvas_size: int = 224,
+) -> dict:
+    x1, y1, x2, y2 = box
+    width_px = max(0.0, (x2 - x1) * (orig_cols / canvas_size))
+    height_px = max(0.0, (y2 - y1) * (orig_rows / canvas_size))
+    if pixel_spacing_mm is not None:
+        row_mm, col_mm = pixel_spacing_mm
+        width_mm = round(width_px * col_mm, 2)
+        height_mm = round(height_px * row_mm, 2)
+        return {
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+            "major_axis_mm": round(max(width_mm, height_mm), 2),
+            "area_mm2": round(width_mm * height_mm, 2),
+        }
+    return {
+        "width_px": round(width_px, 1),
+        "height_px": round(height_px, 1),
+        "width_mm": None,
+        "height_mm": None,
+        "major_axis_mm": None,
+        "area_mm2": None,
+    }
+
+
 def _run_inference(
     *,
     tensor: torch.Tensor,
     metadata: dict,
+    orig_rows: int,
+    orig_cols: int,
+    pixel_spacing_mm: tuple[float, float] | None,
     arch: str,
     run_localization: bool,
 ) -> dict:
@@ -143,6 +228,10 @@ def _run_inference(
 
     scan_img = _tensor_to_pil(tensor)
     gradcam_img = _blend_gradcam(scan_img, heatmap)
+    heatmap_rgba = _heatmap_rgba_image(heatmap, scan_img.size)
+
+    triage = _assess_clinical_triage(positive_prob, threshold)
+    quality = _assess_image_quality(tensor)
 
     detections: list[dict] = []
     localized_data_url: str | None = None
@@ -157,24 +246,68 @@ def _run_inference(
             if score < 0.25:
                 continue
             x1, y1, x2, y2 = [round(v, 1) for v in box]
-            detections.append({"box": [x1, y1, x2, y2], "score": round(score, 4)})
+            meas = _compute_box_measurements(
+                [x1, y1, x2, y2],
+                orig_rows=orig_rows,
+                orig_cols=orig_cols,
+                pixel_spacing_mm=pixel_spacing_mm,
+            )
+            detections.append({"box": [x1, y1, x2, y2], "score": round(score, 4), "measurements": meas})
+            label = (
+                f"{meas['major_axis_mm']}mm ({score:.2f})"
+                if meas.get("major_axis_mm") is not None
+                else f"{score:.2f}"
+            )
             draw.rectangle([x1, y1, x2, y2], outline="#14b8a6", width=2)
-            draw.text((x1 + 3, max(0, y1 - 12)), f"{score:.2f}", fill="#14b8a6")
+            draw.text((x1 + 3, max(0, y1 - 12)), label, fill="#14b8a6")
             if len(detections) >= 3:
                 break
         localized_data_url = _pil_to_data_url(loc_img)
 
     prediction_label = "Positive / Finding Detected" if positive_prob >= threshold else "Normal / Negative"
+    analyzed_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    meas_line = "Not requested"
+    if run_localization:
+        if detections and detections[0]["measurements"].get("major_axis_mm") is not None:
+            m0 = detections[0]["measurements"]
+            meas_line = f"{m0['width_mm']} x {m0['height_mm']} mm (Area {m0['area_mm2']} mm^2)"
+        elif detections:
+            m0 = detections[0]["measurements"]
+            meas_line = f"{m0.get('width_px')} x {m0.get('height_px')} px (PixelSpacing unavailable)"
+        else:
+            meas_line = "No focal detections >= 0.25 confidence"
+
+    clinical_summary = (
+        f"ULTRASOUND AI DECISION SUPPORT REPORT ({analyzed_at})\n"
+        f"Source: {metadata['source']} | Modality: {metadata['modality']} | Resolution: {metadata['resolution']}\n"
+        f"Patient Hash: {metadata['patient_hash']}\n"
+        f"Model: {arch} ({'Trained Checkpoint' if has_checkpoint else 'Base/Untrained Weights'})\n"
+        f"Domain Scope: Trained on BreastMNIST (breast ultrasound)\n"
+        f"Finding: {prediction_label} | Risk Tier: {triage['risk_tier']}\n"
+        f"Positive Probability: {positive_prob * 100:.1f}% (Calibrated Threshold: {threshold:.4f})\n"
+        f"Scan Quality: {quality['status']} (Contrast STD: {quality['contrast_std']})\n"
+        f"Measurements: {meas_line}\n"
+        f"Guidance: {triage['recommended_action']} {quality['guidance']}\n"
+        f"Disclaimer: Decision support only — verify clinically before diagnosis."
+    )
+
     return {
+        "analyzed_at": analyzed_at,
         "architecture": arch,
         "checkpoint_loaded": has_checkpoint,
+        "domain_scope": "Trained on BreastMNIST (cropped breast ultrasound scans)",
         "threshold": threshold,
         "positive_probability": round(positive_prob, 4),
         "prediction": prediction_label,
+        "clinical_triage": triage,
+        "image_quality": quality,
         "metadata": metadata,
+        "clinical_summary": clinical_summary,
         "images": {
             "preprocessed_scan": _pil_to_data_url(scan_img),
             "gradcam_overlay": _pil_to_data_url(gradcam_img),
+            "heatmap_rgba": _pil_to_data_url(heatmap_rgba),
             "localized_scan": localized_data_url,
         },
         "detections": detections,
@@ -231,6 +364,9 @@ def sample_predict(
             "resolution": f"{meta.rows}x{meta.cols}",
             "pixel_spacing_mm": list(meta.pixel_spacing_mm) if meta.pixel_spacing_mm else None,
         },
+        orig_rows=meta.rows,
+        orig_cols=meta.cols,
+        pixel_spacing_mm=meta.pixel_spacing_mm,
         arch=arch,
         run_localization=run_localization,
     )
@@ -262,6 +398,8 @@ async def predict(
                 tensor, meta = load_dicom_tensor(dcm_path, image_size=224)
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid DICOM file: {exc}") from exc
+        orig_rows, orig_cols = meta.rows, meta.cols
+        spacing = meta.pixel_spacing_mm
         metadata = {
             "source": filename,
             "patient_hash": meta.patient_hash,
@@ -277,6 +415,8 @@ async def predict(
             raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
         arr = np.asarray(pil, dtype=np.float32)
         tensor = preprocess_ultrasound_array(arr, image_size=224)
+        orig_rows, orig_cols = pil.height, pil.width
+        spacing = None
         metadata = {
             "source": filename,
             "patient_hash": "N/A (non-DICOM)",
@@ -289,6 +429,9 @@ async def predict(
     return _run_inference(
         tensor=tensor,
         metadata=metadata,
+        orig_rows=orig_rows,
+        orig_cols=orig_cols,
+        pixel_spacing_mm=spacing,
         arch=arch,
         run_localization=run_localization,
     )
